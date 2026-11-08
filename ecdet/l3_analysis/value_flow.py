@@ -3,6 +3,15 @@
 The integer model uses ILP32 scalar widths. Intervals overapproximate inputs;
 they identify missing/insufficient guards, not reachable-path proofs. No ABI
 layout is guessed for structs: typed copies compare element counts instead.
+
+跨函数不变量传播（报告优化优先级）：分析以不动点迭代收集两类摘要——
+1. 函数摘要：成功返回路径（返回真/非零/非常量）上指针参数字段的区间约束，
+   在调用点按"结果为真"或无条件（void/always 桶）应用到实参；
+2. 队列元素界：形如 queue_push(队列*, const 元素*) / queue_pop(队列*, 元素*)
+   的函数按参数形状识别，push 处把实参字段界并集进元素类型级不变量
+   （任一 push 处字段未知则该字段记为未知），pop 成功处应用不变量。
+摘要只收窄或保持调用方既有区间，绝不放宽；未建模的调用（函数指针、|| 分支、
+非比较上下文）不应用任何摘要，回退既有的类型宽度上界语义。
 """
 from __future__ import annotations
 
@@ -114,6 +123,36 @@ class Model:
                                 fields[name]=typ
                 for name in filter(None,names):
                     self.records[name]=fields
+        # stdbool 语义种子：源码宏优先，`return false` 才能按常量 0 归入假路径。
+        self.macros.setdefault('true','1')
+        self.macros.setdefault('false','0')
+        self.summaries={}     # 函数名 -> {'success': {字段键: 区间}, 'always': {...}}
+        self.queue_bounds={}  # 队列结构体名 -> {元素字段: 区间或 None（未知）}
+        self.function_params={}  # 函数名 -> [(参数名, CType, 元素参数是否 const)]
+        self.queue_roles={}   # 函数名 -> ('push'|'pop', 队列参数下标, 元素参数下标, 队列类型, 元素类型, 元素字段)
+        for root in self.roots.values():
+            for n in _walk(root):
+                if n.type!='function_definition':continue
+                decl=child(n,'declarator');fname=text(_decl_name(decl))
+                if not fname or fname in self.function_params:continue
+                plist=[]
+                pnode=child(_function_declarator(decl),'parameters')
+                for p in (pnode.named_children if pnode else []):
+                    if p.type!='parameter_declaration':continue
+                    ds=p.children_by_field_name('declarator')
+                    name,typ=self.declaration(p,ds[0] if ds else None)
+                    head=text(p).split(text(ds[0]),1)[0] if ds else text(p)
+                    plist.append((name,typ,'const' in head))
+                self.function_params[fname]=plist
+        for fname,params in self.function_params.items():
+            for i,(qn,qt,_) in enumerate(params):
+                if qt.pointer!=1 or qt.base not in self.records:continue
+                for j,(en,et,ec) in enumerate(params):
+                    if i==j or et.pointer!=1 or et.base not in self.records:continue
+                    f=next((ff for ff,t in self.records.get(qt.base,{}).items()
+                            if t.pointer==0 and t.count is not None and t.base==et.base),None)
+                    if f is not None:
+                        self.queue_roles.setdefault(fname,('push' if ec else 'pop',i,j,qt.base,et.base,f))
 
     def constant(self, expression, seen=None):
         expression=expression.strip()
@@ -246,9 +285,12 @@ class Model:
 
 
 class Analyzer:
-    def __init__(self,model,path,active):
+    def __init__(self,model,path,active,emit_alerts=True):
         self.model=model;self.path=path;self.active=active
         self.alerts=[];self.seen=set();self.function=''
+        self.emit_alerts=emit_alerts
+        self.params=[]  # 当前函数的 [(参数名, CType)]
+        self.summary={'success':{},'always':{}}
 
     def bounded(self,node,state):
         node=unwrap(node)
@@ -260,7 +302,7 @@ class Analyzer:
         return False
 
     def emit(self,rule,node,message,cwe):
-        if rule not in self.active:return
+        if not self.emit_alerts or rule not in self.active:return
         identity=(rule,node.start_byte)
         if identity in self.seen:return
         self.seen.add(identity)
@@ -273,6 +315,8 @@ class Analyzer:
     def constrain(self,condition,state,truth):
         condition=unwrap(condition)
         if condition is None:return
+        if condition.type=='call_expression':
+            self.apply_call_facts(condition,state,truth);return
         if condition.type=='unary_expression' and text(child(condition,'operator'))=='!':
             self.constrain(child(condition,'argument'),state,not truth);return
         if condition.type!='binary_expression':return
@@ -442,6 +486,82 @@ class Analyzer:
                     bounds=state.values.get(length)
                     if bounds is None or bounds[1]>=capacity[0]:
                         self.emit('CERT C ARR30-C',node,'snprintf返回所需长度；截断后直接将其作为缓冲区有效长度传递，可能越界读取','CWE-125')
+        self.record_queue_push(name,args,state)
+        self.apply_call_facts(node,state,False)
+
+    def record_queue_push(self,name,args,state):
+        """push 形态调用：把实参字段界并集进元素类型级不变量；任一处未知即整字段未知。"""
+        role=self.model.queue_roles.get(name)
+        if not role or role[0]!='push':return
+        _,qi,ei,qbase,ebase,_=role
+        if len(args)<=max(qi,ei):return
+        earg=unwrap(args[ei]);ekey=key(earg)
+        if earg is not None and text(earg).startswith('&'):ekey=ekey[1:]
+        sep='.' if earg is not None and text(earg).startswith('&') else '->'
+        cur=self.model.queue_bounds.get(qbase,{})
+        snap=dict(cur)
+        for f in self.model.records.get(ebase,{}):
+            iv=state.values.get(f'{ekey}{sep}{f}')
+            if f not in cur:
+                snap[f]=iv  # 首个 push 站点：缺失≠未知
+            else:
+                old=cur[f]
+                snap[f]=None if (iv is None or old is None) else (min(iv[0],old[0]),max(iv[1],old[1]))
+        self.model.queue_bounds[qbase]=snap
+
+    def apply_call_facts(self,node,state,success):
+        """把被调函数摘要/队列元素界应用到调用方状态；只收窄，不放宽。"""
+        name=text(child(node,'function'))
+        args=child(node,'arguments').named_children
+        role=self.model.queue_roles.get(name)
+        if success and role and role[0]=='pop':
+            _,qi,ei,qbase,ebase,_=role
+            if len(args)>max(qi,ei):
+                earg=unwrap(args[ei]);ekey=key(earg)
+                sep='.' if earg is not None and text(earg).startswith('&') else '->'
+                if sep=='.':ekey=ekey[1:]
+                for f,b in self.model.queue_bounds.get(qbase,{}).items():
+                    if b is None:continue
+                    t=f'{ekey}{sep}{f}'
+                    cur=state.values.get(t)
+                    if cur:
+                        merged=(max(b[0],cur[0]),min(b[1],cur[1]))
+                        if merged[0]<=merged[1]:state.values[t]=merged
+                    else:state.values[t]=b
+        info=self.model.summaries.get(name)
+        if not info:return
+        params=self.model.function_params.get(name) or []
+        for bucket in (('always','success') if success else ('always',)):
+            for k,iv in info[bucket].items():
+                pname,_,rest=k.partition('->')
+                if not rest:continue
+                idx=next((i for i,(n,t,c) in enumerate(params) if n==pname),None)
+                if idx is None or idx>=len(args):continue
+                aarg=unwrap(args[idx]);akey=key(aarg)
+                asep='.' if aarg is not None and text(aarg).startswith('&') else '->'
+                if asep=='.':akey=akey[1:]
+                t=f'{akey}{asep}{rest}'
+                cur=state.values.get(t)
+                if cur:
+                    merged=(max(iv[0],cur[0]),min(iv[1],cur[1]))
+                    if merged[0]<=merged[1]:state.values[t]=merged
+                else:state.values[t]=iv
+
+    def capture(self,value,state):
+        """记录返回路径上的参数字段区间，形成本函数摘要。"""
+        if value is None:bucket='always'
+        else:
+            v=self.model.constant(text(value))
+            bucket='success' if (v is None or v) else None
+        if bucket is None:return
+        bucket_map=self.summary[bucket]
+        for pname,typ in self.params:
+            if typ.pointer!=1 or typ.base not in self.model.records:continue
+            for f in self.model.records[typ.base]:
+                iv=state.values.get(f'{pname}->{f}')
+                if iv is None:continue
+                old=bucket_map.get(f'{pname}->{f}')
+                bucket_map[f'{pname}->{f}']=(min(iv[0],old[0]),max(iv[1],old[1])) if old else iv
 
     def copy_source(self,node,args,state):
         source=unwrap(args[1]);offset=None
@@ -539,8 +659,23 @@ class Analyzer:
             for case in body.named_children if body else []:
                 if case.type=='case_statement':self.statement(case,state.copy())
             state.values={};state.relations=set();return False
-        if kind in {'while_statement','do_statement'}:
+        if kind=='while_statement':
             # No fixed-point model: inspect with type bounds and do not export guards.
+            # 条件中的被调函数每轮迭代都会重新执行：跨函数摘要（如队列 pop 的元素界）
+            # 在擦除后重放进循环体状态，保持与单次条件判断相同的可靠性。
+            loop=state.copy();loop.values={};loop.relations=set()
+            condition=child(node,'condition')
+            if condition is not None:
+                calls=[]
+                self._collect_condition_calls(condition,True,calls,True)
+                for sub,polarity in calls:
+                    self.apply_call_facts(sub,loop,polarity)
+            self.statement(child(node,'body'),loop)
+            for part in _walk(child(node,'body')):
+                if part.type=='assignment_expression':state.values.pop(key(child(part,'left')),None)
+            state.values={};state.relations=set();return False
+        if kind=='do_statement':
+            # 先执行后判定：条件摘要不能用于首轮循环体，维持整体擦除的保守语义。
             loop=state.copy();loop.values={};loop.relations=set()
             self.statement(child(node,'body'),loop)
             state.values={};state.relations=set();return False
@@ -553,11 +688,34 @@ class Analyzer:
                 if value is not None:
                     self.inspect(value,state);self.assign(_decl_name(d),value,state)
             return False
+        if kind=='return_statement':
+            self.inspect(node,state)
+            # tree-sitter-c 的 return_statement 未给返回表达式命名字段。
+            value=next((c for c in node.named_children if c.type!='comment'),None)
+            self.capture(value,state)
+            return True
         self.inspect(node,state)
         for sub in _walk(node):
             if sub.type=='assignment_expression' and text(child(sub,'operator'))=='=':
                 self.assign(child(sub,'left'),child(sub,'right'),state)
         return kind in {'return_statement','goto_statement','break_statement','continue_statement'}
+
+    def _collect_condition_calls(self,node,polarity,out,conjunctive=True):
+        """收集循环条件中的调用及其极性；`!` 翻转、`||` 分支只允许 always 摘要。"""
+        node=unwrap(node)
+        if node is None or node.type not in {'call_expression','unary_expression','binary_expression'}:return
+        if node.type=='call_expression':
+            out.append((node,polarity and conjunctive));return
+        if node.type=='unary_expression' and text(child(node,'operator'))=='!':
+            self._collect_condition_calls(child(node,'argument'),not polarity,out,conjunctive);return
+        if node.type=='binary_expression':
+            op=text(child(node,'operator'))
+            if op=='&&':
+                self._collect_condition_calls(child(node,'left'),polarity,out,conjunctive)
+                self._collect_condition_calls(child(node,'right'),polarity,out,conjunctive)
+            elif op=='||':
+                self._collect_condition_calls(child(node,'left'),polarity,out,False)
+                self._collect_condition_calls(child(node,'right'),polarity,out,False)
 
     def run(self,root):
         globals_=State()
@@ -569,15 +727,24 @@ class Analyzer:
         for function in (n for n in _walk(root) if n.type=='function_definition'):
             state=globals_.copy();decl=child(function,'declarator')
             self.function=text(_decl_name(decl))
+            self.params=[];self.summary={'success':{},'always':{}}
             params=child(_function_declarator(decl),'parameters')
             for p in params.named_children if params else []:
                 name,typ=self.model.declaration(p,child(p,'declarator'))
                 # A C array parameter is adjusted to a pointer. Its spelling
                 # does not establish the caller's allocation size.
                 if typ.count is not None:typ=replace(typ,count=None,pointer=typ.pointer+1)
-                if name:state.types[name]=typ
-            self.statement(child(function,'body'),state)
+                if name:
+                    state.types[name]=typ
+                    self.params.append((name,typ))
+            exited=self.statement(child(function,'body'),state)
+            if not exited:self.capture(None,state)
             self.lifetime(function,state)
+            stored=self.model.summaries.setdefault(self.function,{'success':{},'always':{}})
+            for bucket in ('success','always'):
+                for k,iv in self.summary[bucket].items():
+                    old=stored[bucket].get(k)
+                    stored[bucket][k]=(min(iv[0],old[0]),max(iv[1],old[1])) if old else iv
         return self.alerts
 
     def lifetime(self,function,state):
@@ -598,6 +765,20 @@ class Analyzer:
                 self.emit('ECDET-CWE-416',n,'释放共享对象字段后未清除或更新该指针，后续调用可能沿悬空字段再次访问','CWE-416')
 
 
+def _converge(model,active,max_rounds=6):
+    """迭代收集跨函数摘要与队列元素界至不动点；超轮次保守截断。"""
+    prev=None
+    for _ in range(max_rounds):
+        model.summaries={};model.queue_bounds={}
+        for path,root in model.roots.items():
+            if path.endswith(('.c','.cc','.cpp')):
+                Analyzer(model,path,active,emit_alerts=False).run(root)
+        cur=(model.summaries,model.queue_bounds)
+        if cur==prev:return True
+        prev=cur
+    return False
+
+
 def check_value_flow(facts,active):
     try:
         model=Model(facts)
@@ -608,6 +789,7 @@ def check_value_flow(facts,active):
     # Source bounds are dispatched by the existing MISRA 21.17 file rule.
     # Keep one alert per source call instead of emitting it a second time.
     active=set(active)-{'MISRA C:2012 21.17'}
+    _converge(model,active)
     for path,root in model.roots.items():
         if path.endswith(('.c','.cc','.cpp')):
             out.extend(Analyzer(model,path,active).run(root))
@@ -622,6 +804,7 @@ def check_copy_source_syntax(fact,ctx):
         except ImportError:
             ctx._copy_source_findings={}
         else:
+            _converge(model,{'MISRA C:2012 21.17'})
             ctx._copy_source_findings={path:Analyzer(model,path,{'MISRA C:2012 21.17'}).run(root)
                                        for path,root in model.roots.items()}
     return ctx._copy_source_findings.get(fact.path)
